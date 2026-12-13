@@ -66,9 +66,10 @@ class Job:
 
 
 def unpainted(graph):
-    """The graph with no cell painted: the conversion as Select pairs alone makes it."""
+    """Hide all manual edits, including pixel strokes and locks, without changing the saved graph."""
     params = graph['overpaint'].params
-    return graph.with_params('overpaint', replace(params, overrides=())) if params.overrides else graph
+    empty = type(params)()
+    return graph.with_params('overpaint', empty) if params != empty else graph
 
 
 def merged(graph):

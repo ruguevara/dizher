@@ -97,6 +97,7 @@ class Converter:
     def invalidate_result(self):
         self.best_paper = None
         self.best_ink = None
+        self.fixed_pixels = None   # -1 automatic, 0/1 fixed in the converter's darker-first pair order
         self.halftoned = None       # the halftoner's bitmap, kept when optimise() replaces dithered_bitmap
         self.dithered_bitmap = None
         self.dithered_result = None
@@ -198,7 +199,10 @@ class Converter:
         levels = self.target_levels(paper, ink)
         if self.checker:   # as exact 0 and 1, error diffusion has nothing to spread
             levels = np.where(levels == 0.5, self.checkerboard(), levels)
-        self.set_bitmap(self.ditherer(paper + levels[..., None] * (ink - paper), paper, ink))
+        bitmap = self.ditherer(paper + levels[..., None] * (ink - paper), paper, ink)
+        if self.fixed_pixels is not None:
+            bitmap = np.where(self.fixed_pixels < 0, bitmap, self.fixed_pixels)
+        self.set_bitmap(bitmap)
         self.halftoned = self.dithered_bitmap
 
     def optimise(self):
@@ -208,13 +212,16 @@ class Converter:
         SSIM term then compares gained luma)."""
         paper, ink = self._duo()
         g = self.gain
+        # A checker stays a checker, and the artist's strokes cannot be toggled or swapped away.
+        fixed = self.target_levels(paper, ink) == 0.5 if self.checker else None
+        if self.fixed_pixels is not None:
+            strokes = self.fixed_pixels >= 0
+            fixed = strokes if fixed is None else fixed | strokes
         report_stage('DBS')
         self.set_bitmap(dbs_duo(self.halftone_target(paper, ink) * g, paper * g, ink * g, init=self.dithered_bitmap,
             scale=self.luma_scale, alpha=self.luma_alpha, structure=self.structure,
             kernels=self.eye_kernels(), noise=(self.luma_noise, self.chroma_noise, self.chroma_noise),
-            on_step=lambda b: report_progress(lambda: self.snapshot(bitmap=b)),
-            # the checker stays a checker: where the lightness gain varies over it, DBS would break it into dashes
-            fixed=self.target_levels(paper, ink) == 0.5 if self.checker else None))
+            on_step=lambda b: report_progress(lambda: self.snapshot(bitmap=b)), fixed=fixed))
 
     def checkerboard(self):
         """The checker level's pattern (dither_levels): each cell's brighter colour on one parity all over the screen,

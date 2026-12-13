@@ -564,6 +564,28 @@ def test_cell_popup(ctx):
     ctx.mouse_move_to_pos(imgui.ImVec2(r.min.x - 50, r.min.y - 50))
 
 
+def test_locked_cell(ctx):
+    """A cell locked in an MCP project ignores the brush until released from its popup."""
+    wait(ctx, lambda: not ui.app.busy and ui.app.result('optimise') is not None, 'a conversion to lock')
+    r = rect(ctx, '//Preview', '**/Screen')
+    ctx.mouse_move_to_pos(imgui.ImVec2(r.min.x + 100, r.max.y + 100))
+    ctx.mouse_click(1)
+    ctx.yield_(2)
+    row, col = ui._cell
+    lock = (row, col, 15, 8, *([0x55] * 8))
+    ui.app.set_params('overpaint', replace(params('overpaint'), locks=(lock,)))
+    wait(ctx, lambda: ui.app.result('overpaint') is not None, 'the locked cell')
+    ui._set_cell(row, col, (1, 7))
+    assert not params('overpaint').overrides
+    assert ui._colours(ui.app.result('overpaint'), row, col) == (15, 8)
+    ctx.set_ref('//$FOCUSED')
+    ctx.item_click('**/Unlock cell')
+    ctx.yield_(2)
+    assert not params('overpaint').locks
+    ctx.key_press(imgui.Key.escape)
+    ctx.yield_(2)
+
+
 def test_paint(ctx):
     """Paint mode: a left click on a swatch picks the ink, a right click the paper, either turns it on; a left drag
     over the preview paints the cells it crosses, one undo step; a right click picks a cell's colours up; Auto as
@@ -842,6 +864,7 @@ TESTS = [
     ('ui', 'method_switch_brings_its_values', test_method_switch_brings_its_values),
     ('ui', 'hover_inspector', test_hover_inspector),
     ('ui', 'cell_popup', test_cell_popup),
+    ('ui', 'locked_cell', test_locked_cell),
     ('ui', 'paint', test_paint),
     ('ui', 'pattern_combo', test_pattern_combo),
     ('ui', 'pattern_gallery', test_pattern_gallery),

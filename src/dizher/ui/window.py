@@ -36,7 +36,7 @@ from mokit.ui.params import params_editor
 from mokit.graph import GraphError, Op
 from mokit.ui.style import Palette
 
-from .. import ops, tone, version
+from .. import ops, painting, tone, version
 from ..converter.converter import os_path
 from .app import Pipeline, merged, project_folder
 from .levels import LevelsEditor
@@ -72,7 +72,7 @@ TRANSPARENT, AUTO, BRIGHT, DIM = -1, -2, -3, -4
 SPECIAL = {TRANSPARENT: (0.0, 0.0, 0.0, 0.0), AUTO: (0.3, 0.3, 0.3, 1.0), BRIGHT: (0.3, 0.3, 0.3, 1.0),
            DIM: (0.3, 0.3, 0.3, 1.0)}   # alpha 0 shows imgui's checkerboard
 LABEL = {AUTO: 'A', BRIGHT: 'B1', DIM: 'B0'}   # on a special's swatch while no mark takes its place
-COUNTED = {'overrides': 'cells', 'picks': 'grey points'}   # params the history counts
+COUNTED = {'overrides': 'cells', 'locks': 'locks', 'picks': 'grey points'}   # params the history counts
 UNDO, REDO = imgui.Key.mod_ctrl | imgui.Key.z, imgui.Key.mod_ctrl | imgui.Key.mod_shift | imgui.Key.z   # Cmd on macOS
 SNAPSHOT = imgui.Key.mod_ctrl | imgui.Key.mod_shift | imgui.Key.s
 
@@ -81,6 +81,8 @@ SNAPSHOT = imgui.Key.mod_ctrl | imgui.Key.mod_shift | imgui.Key.s
 def change(before, after) -> str:
     """A history step's label: the params that differ between two graphs, with their new values."""
     def show(name, v):
+        if name == 'pixels':
+            return str(painting.pixel_count(v))
         if name in COUNTED:   # a count, not a wall of numbers
             return f'{len(v)} {COUNTED[name]}'
         if isinstance(v, tuple) and v and isinstance(v[0], tuple):   # channels, curves: the name alone
@@ -284,14 +286,17 @@ class OverpaintEditor:
     def __init__(self, app) -> None:
         self.app = app   # the Pipeline, whose unpainted view Hide switches
         self.on, self.ink, self.paper = False, 15, TRANSPARENT   # bright white on the Spectrum, light grey on the C64
-        self._fixed = (None, None, ())   # (overrides, selection, their fix): kept, as a frame asks for it again
+        self._fixed = (None, None, (), ())   # overrides, selection, locks, fixed overrides
 
-    def fixed(self, overrides: tuple, selection) -> tuple:
+    def fixed(self, overrides: tuple, selection, locks=()) -> tuple:
         """ops.fix_overrides, recomputed only when the painted cells or the selection change."""
-        if self._fixed[0] != overrides or self._fixed[1] is not selection:
+        if self._fixed[:3] != (overrides, selection, locks):
             fix = ops.fix_overrides(selection, overrides) if selection is not None and overrides else overrides
-            self._fixed = (overrides, selection, fix)
-        return self._fixed[2]
+            if locks:
+                locked = {lock[:2] for lock in locks}
+                fix = tuple(sorted([o for o in fix if o[:2] not in locked] + [o for o in overrides if o[:2] in locked]))
+            self._fixed = (overrides, selection, locks, fix)
+        return self._fixed[3]
 
     def paint(self, on: bool) -> None:
         """Paint mode on or off; on shows the painted cells, Hide goes off."""
@@ -305,14 +310,14 @@ class OverpaintEditor:
             self.paint(not self.on)
         widgets.tooltip('Paint cells in the preview; Esc ends')
         imgui.same_line()
-        imgui.begin_disabled(not params.overrides and not self.app.unpainted)
+        imgui.begin_disabled(params == type(params)() and not self.app.unpainted)
         if widgets.toggle_button('Hide', self.app.unpainted):
             self.app.set_unpainted(not self.app.unpainted)
             self.on = self.on and not self.app.unpainted
         imgui.end_disabled()
         widgets.tooltip('Show the conversion without the painted cells; they stay in the project')
         imgui.same_line()
-        fixed = self.fixed(params.overrides, selection)
+        fixed = self.fixed(params.overrides, selection, params.locks)
         imgui.begin_disabled(fixed == params.overrides)
         if imgui.small_button('Freeze all'):
             on_change(replace(params, overrides=fixed))
@@ -320,6 +325,8 @@ class OverpaintEditor:
         widgets.tooltip('Paint every cell with the colours it shows: the whole field stops following Select '
                         'pairs, an Auto ink or paper and a pair the palette cannot show become the ones shown')
         imgui.text(f'{len(params.overrides)} cells painted' + (', hidden' if self.app.unpainted else ''))
+        if params.pixels or params.locks:
+            imgui.text(f'{painting.pixel_count(params.pixels)} manual pixels, {len(params.locks)} locked cells')
         if selection is not None:
             palette = selection.palette
             def pick(i, button):   # picking a colour is picking up the brush: Paint mode goes on
@@ -737,7 +744,8 @@ class Window:
 
     def _colours(self, conv, r: int, c: int) -> tuple:
         """The cell's (paper, ink) as conv shows it, a painted colour in its painted role (ops.shown_pairs)."""
-        painted = ops.painted_field(self.app.graph['overpaint'].params.overrides, conv.best_attr_indexes.shape)
+        params = self.app.graph['overpaint'].params
+        painted = ops.painted_field(params.overrides, conv.best_attr_indexes.shape, params.locks)
         return tuple(int(x) for x in ops.shown_pairs(conv, painted)[r, c])
 
     def _painted(self, r: int, c: int) -> tuple:
@@ -747,6 +755,8 @@ class Window:
     def _set_cell(self, r: int, c: int, pair, held: bool = False) -> None:
         """Paint the cell (paper, ink), -1 keeping the selection's colour; None, or both -1, gives it back."""
         params = self.app.graph['overpaint'].params
+        if any(lock[:2] == (r, c) for lock in params.locks):
+            return
         rest = tuple(o for o in params.overrides if o[:2] != (r, c))
         new = rest if pair is None or tuple(pair) == (-1, -1) else tuple(sorted(rest + ((r, c, *pair),)))
         if new != params.overrides:
@@ -832,7 +842,8 @@ class Window:
     def _painted_cells(self, cell, zoom: int, cells) -> None:
         """Paint mode: the painted cells outlined over the image just drawn, cells its (rows, columns)."""
         lo, (h, w), col = imgui.get_item_rect_min(), cell, imgui.get_color_u32(Palette.warn)
-        for r, c, *_ in self.app.graph['overpaint'].params.overrides:
+        params = self.app.graph['overpaint'].params
+        for r, c, *_ in params.overrides + params.locks:
             if r < cells[0] and c < cells[1]:
                 a = imgui.ImVec2(lo.x + c * w * zoom, lo.y + r * h * zoom)
                 imgui.get_window_draw_list().add_rect(a, imgui.ImVec2(a.x + w * zoom, a.y + h * zoom), col)
@@ -871,6 +882,13 @@ class Window:
         the paper, Auto the selection's. Clear overpaint gives the whole cell back."""
         self._cell = self._zoom(self._cell, cell, shown, 'popup') or self._cell
         (r, c), painted = self._cell, self._painted(*self._cell)
+        params = self.app.graph['overpaint'].params
+        if any(lock[:2] == self._cell for lock in params.locks):
+            self._candidates(r, c)
+            if imgui.button('Unlock cell'):
+                remaining = tuple(lock for lock in params.locks if lock[:2] != self._cell)
+                self.app.set_params('overpaint', replace(params, locks=remaining))
+            return
         conv = self._candidates(r, c, lambda pair: self._set_cell(r, c, pair))
         if conv is None:
             return

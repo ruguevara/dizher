@@ -1,4 +1,5 @@
 """Debug views of a conversion: numpy images from a Converter, no imgui."""
+import cv2
 import numpy as np
 
 from ..converter.energy import LRGB2OPP
@@ -38,3 +39,19 @@ def seam_view(c) -> np.ndarray:
     for dx in (w - 1, w):
         out[:, dx::w][:, :Lv.shape[1]] = np.maximum(out[:, dx::w][:, :Lv.shape[1]], edge[:, ::w])
     return out
+
+def seen_view(rgb: np.ndarray, scale: int, gamma: float) -> np.ndarray:
+    """An image as an eye sees it: upscaled to the size it is shown at, then in linear opponent space its lightness
+    blurred by sigma 0.75 and its colour by 1 screen pixel, times the scale."""
+    big = np.repeat(np.repeat(rgb, scale, axis=0), scale, axis=1).astype(np.float32)
+    opp = (big ** gamma) @ LRGB2OPP.T
+    for k, sigma in enumerate((0.75, 1.0, 1.0)):
+        opp[..., k] = cv2.GaussianBlur(opp[..., k], (0, 0), sigma * scale)
+    return (opp @ np.linalg.inv(LRGB2OPP).T).clip(0, 1) ** (1 / gamma)
+
+def pairs_view(c, pairs: np.ndarray) -> np.ndarray:
+    """Every cell as flat halves of its colours: the paper left, the ink right. pairs: (R, C, 2) palette indexes."""
+    h, w = c.cell
+    ink = np.tile(np.arange(w) >= w // 2, (pairs.shape[0] * h, pairs.shape[1]))     # (H, W) which half a pixel is in
+    idx = np.take_along_axis(c.expand_cells(pairs), ink[..., None].astype(int), axis=-1)[..., 0]
+    return c.palette.as_float()[idx]
