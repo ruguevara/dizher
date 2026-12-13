@@ -23,7 +23,7 @@ from .halftoning.noise.noise import BLUE_NOISE_RESOLUTION
 from .halftoning.ordered.matrices import MATRICES, RENAMED
 from .halftoning.error_distribution.kernels import KERNELS
 from .platforms import Mode, c64, zxspectrum
-from . import tone
+from . import painting, tone
 from .progress import reporting
 
 MODES = {m.name: m for m in (zxspectrum.STANDARD, c64.HIRES)}
@@ -256,15 +256,32 @@ def select_pairs(prepared: Converter,
 def overpaint(selection: Converter,
               overrides: Annotated[tuple[tuple[int, int, int, int], ...],
                                    meta(help="cells painted by hand: (row, column, paper, ink), palette indexes, "
-                                             "-1 keeping the selection's colour")] = ()
+                                             "-1 keeping the selection's colour")] = (),
+              pixels: Annotated[tuple[str, ...],
+                                meta(help="dots drawn by hand, a string per screen row from the top: '0' paper, '1' ink "
+                                          "as the cell shows them, '.' left to the halftoner; trailing dots dropped")] = (),
+              locks: Annotated[tuple[tuple[int, ...], ...],
+                               meta(help="cells frozen as they were shown: (row, column, paper, ink, the cell's rows "
+                                         "of bits as bytes, top first); they keep their pair and dots when the "
+                                         "conversion changes")] = ()
               ) -> Converter:
     """Cells painted by hand over the selection (the UI's Paint mode and right-click popup); the neighbours keep their
     pairs. A paper and ink the Target palette does not pair become the nearest pair it does, the painted colours
-    kept first: on the Spectrum a bright ink over a dim paper brightens the paper. A cell off the screen is skipped."""
-    if not overrides:
+    kept first: on the Spectrum a bright ink over a dim paper brightens the paper. A cell off the screen is skipped.
+    Manual dots and locked cells keep their bits through halftoning and optimisation."""
+    if not (overrides or pixels or locks):
         return selection
+    field = painted_field(overrides, selection.best_attr_indexes.shape, locks)
+    painted = _paint_pairs(selection, field) if overrides or locks else selection.copy()
+    if pixels or locks:
+        bits = painting.fixed_pixels(selection.mode, pixels, locks)
+        _, swapped = _pair_order(painted, field)
+        painted.fixed_pixels = np.where(bits < 0, -1, bits ^ painted.expand_cells(swapped))
+    return painted
+
+
+def _paint_pairs(selection: Converter, paint: np.ndarray) -> Converter:
     labels = selection.best_attr_indexes.copy()
-    paint = painted_field(overrides, labels.shape)
     rows, cols = np.nonzero((paint >= 0).any(-1))
     pairs = np.array(list(selection.palette.iter_idxs_pairs()))   # (P, 2) paper, ink
     rgb = selection.palette.as_float()
@@ -282,12 +299,14 @@ def overpaint(selection: Converter,
 PAINTED = 1e3   # a painted colour's distance against a kept one's: the nearest pair keeps the painted colours first
 
 
-def painted_field(overrides: tuple, shape) -> np.ndarray:
+def painted_field(overrides: tuple, shape, locks=()) -> np.ndarray:
     """(R, C, 2) every cell's painted (paper, ink), -1 where it keeps the selection's; cells off the screen dropped."""
     field = np.full((*shape, 2), -1, dtype=np.int64)
-    o = np.array(overrides, dtype=np.int64).reshape(-1, 4)
-    o = o[(o[:, 0] < shape[0]) & (o[:, 1] < shape[1])]
-    field[o[:, 0], o[:, 1]] = o[:, 2:]
+    for entries in (overrides, locks):
+        if entries:
+            o = np.array(entries, dtype=np.int64)
+            o = o[(o[:, 0] >= 0) & (o[:, 0] < shape[0]) & (o[:, 1] >= 0) & (o[:, 1] < shape[1])]
+            field[o[:, 0], o[:, 1]] = o[:, 2:4]
     return field
 
 
@@ -295,11 +314,23 @@ def shown_pairs(conv: Converter, painted: np.ndarray) -> np.ndarray:
     """(R, C, 2) every cell's (paper, ink) as conv shows it, a painted colour (painted_field) in its painted role,
     matched by colour as Overpaint matches it, so either black reads as the painted one; the pair is unordered, the
     darker colour its paper where nothing is painted."""
-    pairs = np.array(list(conv.palette.iter_idxs_pairs()))[conv.best_attr_indexes]   # (R, C, 2) the darker first
+    pairs, swapped = _pair_order(conv, painted)
+    return np.where(swapped[..., None], pairs[..., ::-1], pairs)
+
+
+def _pair_order(conv: Converter, painted: np.ndarray):
+    """The converter's darker-first pairs and the cells where the brush shows them in reverse."""
+    pairs = np.array(list(conv.palette.iter_idxs_pairs()))[conv.best_attr_indexes]
     rgb = conv.palette.as_float()
     off = lambda shown: sum(np.where(painted[..., k] >= 0, np.linalg.norm(rgb[shown[..., k]] - rgb[painted[..., k]],
                                                                          axis=-1), 0) for k in (0, 1))
-    return np.where((off(pairs[..., ::-1]) < off(pairs))[..., None], pairs[..., ::-1], pairs)
+    return pairs, off(pairs[..., ::-1]) < off(pairs)
+
+
+def shown_bitmap(conv: Converter, painted: np.ndarray) -> np.ndarray:
+    """Bits in the same paper/ink order as shown_pairs, including a dark ink on light paper."""
+    _, swapped = _pair_order(conv, painted)
+    return (conv.dithered_bitmap > 0) ^ conv.expand_cells(swapped)
 
 
 def fix_overrides(selection: Converter, overrides: tuple) -> tuple:

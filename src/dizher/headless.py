@@ -1,6 +1,6 @@
 """A conversion held between calls, with no UI: what an automation layer (the MCP server) drives. Stages run
 synchronously through mokit's evaluate, the memo kept so an edit reruns only what it changed."""
-from dataclasses import fields
+from dataclasses import fields, replace
 from pathlib import Path
 from typing import Optional
 
@@ -11,7 +11,7 @@ from mokit.graph import Digests, Graph, Memo, Op, evaluate
 from mokit.paths import exists
 from mokit.project import PROJECT_FILE, create_project, load_project, params_from_json, params_to_json, save_project
 
-from . import ops
+from . import ops, painting
 from .ui.app import merged, project_folder
 from .ui.views import error_view, pairs_view, seen_view
 
@@ -96,7 +96,8 @@ class Session:
                 'mode': {'name': mode.name, 'size': [H, W], 'cell': [h, w], 'cells': [H // h, W // w]},
                 'palette': [{'index': i, 'name': mode.palette.name(i), 'rgb': [int(v) for v in mode.palette[i]],
                              'enabled': i in mode.palette.enabled} for i in range(len(mode.palette))],
-                'painted': len(self.graph['overpaint'].params.overrides), 'nodes': nodes}
+                'painted': len(self._paint.overrides), 'painted_pixels': painting.pixel_count(self._paint.pixels),
+                'locked': len(self._paint.locks), 'nodes': nodes}
 
     def set_params(self, changes: dict) -> dict:
         """{node: {param: value}} set, all or nothing; returns what was set, as stored."""
@@ -104,7 +105,7 @@ class Session:
         graph, done = self.graph, {}
         for nid, new in changes.items():
             if nid == 'overpaint':
-                raise ValueError("overpaint is set with paint")
+                raise ValueError("use paint, paint_pixels, paint_pattern or lock_cells for overpaint")
             _check([n for n, *_ in ops.PIPELINE if graph[n].params is not None], nid, 'node')
             params = graph[nid].params
             for k in new:
@@ -145,12 +146,22 @@ class Session:
             raise ValueError(f"region {tuple(region)} does not fit the {rows} x {cols} cells of the screen")
         return r, c, r + nr, c + nc
 
+    @property
+    def _paint(self):
+        return self.graph['overpaint'].params
+
+    @property
+    def locked_cells(self):
+        return {lock[:2] for lock in self._paint.locks}
+
+    def _painted_field(self, conv):
+        return ops.painted_field(self._paint.overrides, conv.best_attr_indexes.shape, self._paint.locks)
+
     def cells(self, region=None) -> np.ndarray:
         """(R, C, 2) each cell's (paper, ink) palette indexes as shown."""
         r0, c0, r1, c1 = self._region(region)
         conv = self._eval('overpaint')
-        shown = ops.shown_pairs(conv, ops.painted_field(self.graph['overpaint'].params.overrides,
-                                                        conv.best_attr_indexes.shape))
+        shown = ops.shown_pairs(conv, self._painted_field(conv))
         return shown[r0:r1, c0:c1]
 
     def render(self, view='result', stage='optimise', scale=3, region=None, grid=False) -> np.ndarray:
@@ -183,21 +194,48 @@ class Session:
 
     def paint(self, cells, clear=False) -> int:
         """Merge (row, col, paper, ink) cells into the overpaint: -1 keeps a role's automatic colour, (row, col, -1, -1)
-        un-paints. clear drops the existing ones first. Returns the painted cell count."""
+        un-paints. clear drops unlocked overrides first. Returns the painted cell count."""
+        overrides = painting.paint_cells(self._mode(), self._paint.overrides, cells, self.locked_cells, clear)
+        self.graph = self.graph.with_params('overpaint', replace(self._paint, overrides=overrides))
+        return len(overrides)
+
+    def paint_pixels(self, pixels, clear=False) -> int:
+        """Set (x, y, role) strokes in the displayed pair order. Return the number of manual pixels."""
+        rows = painting.paint_pixels(self._mode(), self._paint.pixels, pixels, self.locked_cells, clear)
+        self.graph = self.graph.with_params('overpaint', replace(self._paint, pixels=rows))
+        return painting.pixel_count(rows)
+
+    def paint_pattern(self, x, y, pattern, width=None, height=None, mask=None) -> int:
+        """Tile a masked pattern as a single batch of pixel edits."""
+        return self.paint_pixels(painting.pattern_pixels(self._mode(), x, y, pattern, width, height, mask))
+
+    def lock_cells(self, cells=None, locked=True, region=None, stage='optimise') -> int:
+        """Freeze the colours and bits shown at stage, or release them. Existing locks are never recaptured."""
         mode = self._mode()
-        rows, cols = mode.size[0] // mode.cell[0], mode.size[1] // mode.cell[1]
-        cells = [tuple(int(v) for v in cell) for cell in cells]
-        for r, c, *colours in cells:
-            if not (0 <= r < rows and 0 <= c < cols):
-                raise ValueError(f"cell ({r}, {c}) is off the {rows} x {cols} cells of the screen")
-            if len(colours) != 2 or not all(-1 <= v < len(mode.palette) for v in colours):
-                raise ValueError(f"cell ({r}, {c}): colours {colours} must be -1 or palette indexes 0..{len(mode.palette) - 1}")
-        painted = {} if clear else {o[:2]: o for o in self.graph['overpaint'].params.overrides}
-        painted.update({cell[:2]: cell for cell in cells})
-        params = self.graph['overpaint'].params
-        self.graph = self.graph.with_params('overpaint', type(params)(tuple(sorted(
-            o for o in painted.values() if o[2:] != (-1, -1)))))
-        return len(self.graph['overpaint'].params.overrides)
+        _check(STAGES, stage, 'stage')
+        if (cells is None) == (region is None):
+            raise ValueError('pass either cells or region')
+        if region is not None:
+            r0, c0, r1, c1 = self._region(region)
+            cells = [(r, c) for r in range(r0, r1) for c in range(c0, c1)]
+        coords = set()
+        for r, c in cells:
+            painting.check_cell(mode, r, c)
+            coords.add((r, c))
+        locks = {lock[:2]: lock for lock in self._paint.locks}
+        if locked:
+            new = coords - locks.keys()
+            if new:
+                conv = self._eval(stage)
+                field = self._painted_field(conv)
+                bits, pairs = ops.shown_bitmap(conv, field), ops.shown_pairs(conv, field)
+                for lock in painting.capture(bits, pairs, mode.cell, new):
+                    locks[lock[:2]] = lock
+        else:
+            for coord in coords:
+                locks.pop(coord, None)
+        self.graph = self.graph.with_params('overpaint', replace(self._paint, locks=tuple(sorted(locks.values()))))
+        return len(locks)
 
     def save(self) -> Path:
         """The project into its folder, as the UI opens it."""

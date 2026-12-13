@@ -2,7 +2,8 @@
 
 `dizher-mcp` lets an AI model drive a conversion through the
 [Model Context Protocol](https://modelcontextprotocol.io): open an image, look at the result, change
-the settings, paint cells, save the project and export the screen file. It runs the same pipeline as
+the settings, paint cells' colours, draw pixels over the result, lock finished cells, save the project
+and export the screen file. It runs the same pipeline as
 the app and writes the same project folder, so what a model did opens in Dizher and can be carried on
 by hand.
 
@@ -41,22 +42,28 @@ Claude Desktop and other clients that take a JSON entry:
     }
 
 Start a new session after adding it; the tools appear as `open`, `describe`, `set_params`, `render`,
-`cells`, `paint`, `save` and `export`.
+`cells`, `paint`, `paint_pixels`, `paint_pattern`, `lock_cells`, `save` and `export`.
 
 ## Tools
 
 | Tool | What it does |
 | --- | --- |
 | `open(path)` | Opens an image, with its saved project if there is one, or a project folder. Returns `describe`. |
-| `describe()` | The image, the screen mode and cell grid, the palette with its indexes, and every stage's parameters with value, default, range or choices, and help. |
+| `describe()` | The image, the screen mode and cell grid, the palette with its indexes, the counts of painted cells, hand-drawn pixels and locked cells, and every stage's parameters with value, default, range or choices, and help. |
 | `set_params(changes)` | Sets parameters, `{"stage": {"param": value}}`. All or nothing: a wrong name or a value out of range changes nothing and says why. |
 | `render(view, stage, scale, region, grid)` | A PNG of the conversion, see below. |
-| `cells(region)` | Every cell's paper/ink palette indexes as text, painted cells included. |
-| `paint(cells, clear)` | Forces cells' pairs: `[row, col, paper, ink]`, `-1` keeping the automatic colour, `[row, col, -1, -1]` un-painting the cell. `clear` drops all painted cells first. |
+| `cells(region)` | Every cell's paper/ink palette indexes as text, painted cells included; a `*` marks a locked cell. |
+| `paint(cells, clear)` | Forces cells' pairs: `[row, col, paper, ink]`, `-1` keeping the automatic colour, `[row, col, -1, -1]` un-painting the cell. `clear` drops the painted cells that are not locked first. |
+| `paint_pixels(pixels, clear)` | Draws single pixels: `[x, y, bit]`, 0 for the cell's paper, 1 for its ink, -1 giving the pixel back to the halftoner. `clear` drops the drawn pixels outside locked cells first. |
+| `paint_pattern(x, y, pattern, width, height, mask)` | Tiles a pattern of pixels over a rectangle, through an optional mask. |
+| `lock_cells(cells, locked, region, stage)` | Freezes cells as they are shown, pair and pixels, or releases them. |
 | `save()` | Writes the project folder beside the image, the one the app opens for it. |
 | `export(path)` | Writes `.scr` (ZX Spectrum) or `.art` (C64 hires) natively, anything else as PNG. A relative path goes into the project's `build` folder. |
 
 Pass absolute paths to `open`: a relative one is resolved from wherever the client started the server.
+
+Cells are addressed as row, column, and pixels as x, y from the top left; both count from zero. A
+call is all or nothing: one item off the screen or on a locked cell rejects the whole batch.
 
 ### Views
 
@@ -97,7 +104,9 @@ A conversion usually goes in this order, each step checked with a render:
    (`surface` cleans up patchy regions), `halftoner`, `halftone`, `optimise`.
 4. Render `pairs` with `grid`, zoom `result` and `source` on the same `region`, and `paint` the cells
    whose pair is wrong.
-5. `save`, then `export` the `.scr`.
+5. Draw what the conversion cannot: outlines, highlights and hatching with `paint_pixels` and
+   `paint_pattern`, and `lock_cells` on what is finished.
+6. `save`, then `export` the `.scr`.
 
 Painting, in palette indexes from `describe`: on the Spectrum 0 to 7 are black, blue, red, magenta,
 green, cyan, yellow and white, and 8 to 15 the same colours bright. A cell's two colours share one
@@ -137,19 +146,49 @@ pixel:
      "halftone": {"dithering": 0},
      "optimise": {"enabled": false}}
 
-### Drawing
+## Drawing on the result
 
-The server reads the source file again when it changes on disk. A model that draws, with code or with
-another program's MCP server, can save over the image and call `render` to see the redrawn picture
-converted with the same settings and painted cells.
+`paint` chooses a cell's two colours; `paint_pixels` and `paint_pattern` choose which of the two each
+pixel is. A drawn pixel is a role, not a colour: 0 is the cell's paper and 1 its ink, as `cells` shows
+them. Recolour the cell and the stroke takes the new colours. The halftoner and the optimiser leave
+drawn pixels alone and work around them.
 
-The server edits the source picture's conversion, not the converted pixels: there is no tool to set a
-single pixel of the result.
+`paint_pixels` takes `[x, y, bit]` items, -1 giving a pixel back to the halftoner.
+
+`paint_pattern` repeats a tile from the pixel `(x, y)` over `width` by `height`. The pattern is a list
+of rows of characters: `0` paper, `1` ink, `.` leaves the pixel as it is, `-` gives it back to the
+halftoner. A `mask` of the same size as the rectangle, rows of `0` and `1`, lets the pattern through
+only where it has a `1`. Without `width` and `height` the rectangle is the mask's size, or one tile.
+
+`lock_cells` takes `cells` as `[[row, col], ...]` or a `region`, and freezes them as the given `stage`
+shows them: the pair and every pixel. A locked cell stays as it is when the settings or the source
+change, and refuses painting. Lock with the stage you looked at. `locked: false` releases the cells:
+the strokes drawn in them are still there, over the current conversion. The target palette still
+applies: with a locked colour disabled the cell shows the nearest pair until it is enabled again.
+
+A checker in a masked shape, two highlights, and the cell locked:
+
+    [["paint", {"cells": [[1, 2, 8, 13]]}],
+     ["paint_pattern", {"x": 16, "y": 8, "pattern": ["10", "01"],
+                        "mask": ["001100", "011110", "111111", "011110"]}],
+     ["paint_pixels", {"pixels": [[18, 9, 1], [19, 9, 1]]}],
+     ["render", {"region": [1, 2, 1, 1], "scale": 24, "stage": "halftone"}],
+     ["lock_cells", {"cells": [[1, 2]], "stage": "halftone"}],
+     ["save", {}]]
+
+## Redrawing the source
+
+The server reads the source file again when it changes on disk. A model that draws the picture itself,
+with code or with another program's MCP server, can save over the image and call `render` to see it
+converted with the same settings, painted cells and drawn pixels. Locked cells keep what they showed.
 
 ## With the app
 
 `save` writes `project.json` in the folder beside the image, named as the image. Opening the image in
-Dizher opens that project, with the model's settings and painted cells, undoable there.
+Dizher opens that project with the model's settings, painted cells, drawn pixels and locks. The
+Overpaint block counts them; its Hide shows the conversion without any of them and its Reset removes
+them all. A locked cell ignores the brush; right-click it and choose Unlock cell to release it. The
+app has no tool of its own for drawing pixels yet.
 
 The app reads the project when it opens the image and does not follow later changes on disk, and with
 autosave on an edit in the app writes over them. Close the image in the app while a model works on it.

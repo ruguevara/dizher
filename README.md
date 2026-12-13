@@ -48,8 +48,9 @@ opened"). Clear the download's quarantine flag once after unpacking:
 ### MCP server
 
 `dizher-mcp` lets an AI model drive a conversion: open an image, look at the result, change the
-settings, paint cells, save the project and export. Experimental. Install it with
-`pip install -e '.[mcp]'`; connecting a client and the tools are in [docs/mcp.md](docs/mcp.md).
+settings, paint cells' colours, draw pixels and patterns over the result, lock finished cells, save the
+project and export. Experimental. Install it with `pip install -e '.[mcp]'`; connecting a client and
+the tools are in [docs/mcp.md](docs/mcp.md).
 
 ### Tests
 

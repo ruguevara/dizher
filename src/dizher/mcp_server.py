@@ -12,7 +12,10 @@ Dizher converts an image for the ZX Spectrum / C64: one paper+ink colour pair pe
 Loop: `open` an image, `render` 'source' and 'seen' and compare them, change parameters with `set_params` (ranges and
 help come from `describe`; the tone nodes framing/light/levels/local/contrast/color/detail shape the picture before
 conversion, the nodes metric/select/halftoner/halftone/optimise shape the conversion), `paint` the cells whose
-automatic pair is wrong, `save` so the user sees it in the Dizher app, `export` a .scr.
+automatic pair is wrong. Use `cells` to see paper/ink, `paint_pixels` for outlines and `paint_pattern` for masked
+hatching. Pixel coordinates are x,y from the top left. Cell coordinates are row,column. Both start at zero.
+Use stage='halftone' for quick iterations, `lock_cells` to freeze finished areas, `save` to keep edits in the
+Dizher project and `export` for the final screen.
 The source image file is re-read when it changes on disk, so redrawing or retouching it in any tool and calling
 `render` again reconverts it. For a picture already drawn at 256x192 with two colours per cell use select.coherence 0,
 select.luma_noise 0.1, halftone.dithering 0, optimise.enabled false to keep it pixel for pixel."""
@@ -41,7 +44,7 @@ def open(path: str) -> dict:
 
 @tool
 def describe() -> dict:
-    """The open conversion: image, mode (platform, size, cell grid), palette, painted cells, and every node's
+    """The open conversion: image, mode, palette, counts of painted cells, manual pixels and locks, and every node's
     parameters with value, default, range or choices, and help."""
     return session.describe()
 
@@ -69,19 +72,51 @@ def render(view: str = 'result', stage: str = 'optimise', scale: int = 3, region
 @tool
 def cells(region: list[int] | None = None) -> str:
     """Each cell's paper/ink palette indexes as shown, painted cells included: text, one line per cell row
-    (`row 5: 0/7 1/6 ...`). region: [row, col, rows, cols] in cells; default all."""
+    (`row 5: 0/7 1/6* ...`). A * marks a locked cell. region: [row, col, rows, cols] in cells; default all."""
     c = session.cells(region)
     r0, c0 = (region or [0, 0])[:2]
     head = f'columns {c0}-{c0 + c.shape[1] - 1}'
-    return '\n'.join([head] + [f'row {r0 + i}: ' + ' '.join(f'{p}/{k}' for p, k in row) for i, row in enumerate(c)])
+    locked = session.locked_cells
+    lines = [head]
+    for r, row in enumerate(c, r0):
+        pairs = (f'{p}/{k}' + ('*' if (r, col) in locked else '') for col, (p, k) in enumerate(row, c0))
+        lines.append(f'row {r}: ' + ' '.join(pairs))
+    return '\n'.join(lines)
 
 
 @tool
 def paint(cells: list[list[int]], clear: bool = False) -> int:
     """Force cells' colour pairs: each item [row, col, paper, ink] with palette indexes; -1 keeps the automatic
-    colour, [row, col, -1, -1] un-paints the cell. clear=True drops all painted cells first. Returns the number of
+    colour, [row, col, -1, -1] un-paints the cell. clear=True drops unlocked colour edits first. Returns the number of
     painted cells."""
     return session.paint(cells, clear)
+
+
+@tool
+def paint_pixels(pixels: list[list[int]], clear: bool = False) -> int:
+    """Draw [x, y, bit] pixels in screen coordinates, top left (0, 0). Use 0 for paper, 1 for ink as shown by
+    cells(), -1 to restore automatic halftoning. Use paint to change colours. clear=True removes unlocked pixel
+    edits before drawing. Locked cells reject the whole batch. Returns the total manual pixel count."""
+    return session.paint_pixels(pixels, clear)
+
+
+@tool
+def paint_pattern(x: int, y: int, pattern: list[str], width: int | None = None, height: int | None = None,
+                  mask: list[str] | None = None) -> int:
+    """Tile rows of '0' paper, '1' ink, '.' transparent, '-' restore automatic, starting at screen pixel (x,y).
+    E.g. pattern=["10","01"], width=16, height=8. Optional mask rows cover the destination once: '1' draws,
+    '0' skips. Size defaults to the mask's or one tile. Returns the total manual pixel count."""
+    return session.paint_pattern(x, y, pattern, width, height, mask)
+
+
+@tool
+def lock_cells(cells: list[list[int]] | None = None, locked: bool = True, region: list[int] | None = None,
+               stage: str = 'optimise') -> int:
+    """Freeze the current pair and bitmap against reconversion within the target palette. Pass cells=[[row,col], ...] or
+    region=[row,col,rows,cols]. stage='optimise' captures the final, 'halftone' the fast preview. Locked cells
+    reject painting. locked=False releases them, revealing the editable strokes over the current conversion.
+    Returns the total locked cell count."""
+    return session.lock_cells(cells, locked, region, stage)
 
 
 @tool
